@@ -1,3 +1,4 @@
+// src/runners.hpp
 #pragma once
 
 #include <chrono>
@@ -6,6 +7,8 @@
 #include <thread>
 #include <span>
 #include <vector>
+#include <fstream>
+#include <sstream>
 
 #include "core/reactor_util.hpp"
 #include "core/batch_manager.hpp"
@@ -14,6 +17,7 @@
 #include "rl/actor_critic.hpp"
 #include "rl/reactor_gym.hpp"
 #include "rl/rollout_buffer.hpp"
+#include "rl/ppo_trainer.hpp"
 
 namespace reactor_optimizer::runners {
 
@@ -94,47 +98,179 @@ ReactorState<W, H, Config> run_simulated_annealing(std::span<const BlockType> al
     return absolute_best_reactor;
 }
 
-inline void run_ppo_collection(int num_envs = 1000, int num_steps = 25) {
+template <size_t W, size_t H, core::ReactorConfig Config>
+inline void run_ppo_training(int num_envs = 1000, int num_generations = 500) {
     std::cout << "Initializing PPO environment..." << std::endl;
+    int num_steps = W * H;
 
-    // 1. Initialize the Neural Network
-    rl::ActorCritic model;
-    
-    // 2. Initialize the parallel environment manager
-    rl::VectorEnvManager env_manager(num_envs);
-    
-    // 3. Initialize the rollout buffer
-    rl::RolloutBuffer buffer(num_steps, num_envs);
+    // Device selection.
+    torch::Device device(torch::kCPU);
+    if (torch::cuda::is_available()) {
+        std::cout << "CUDA detected. Running on GPU." << std::endl;
+        device = torch::Device(torch::kCUDA);
 
-    std::cout << "Starting rollout collection..." << std::endl;
-
-    // Reset all environments to get the initial blank states
-    torch::Tensor obs = env_manager.reset_all();
-
-    // Play the game to fill the buffer
-    for (int step = 0; step < num_steps; ++step) {
-        torch::NoGradGuard no_grad;
-
-        rl::ActorCriticOutput out = model->forward(obs);
-
-        torch::Tensor probs = torch::softmax(out.action_logits, /*dim=*/-1);
-        torch::Tensor actions = torch::multinomial(probs, /*num_samples=*/1).squeeze(-1);
-        
-        torch::Tensor action_probs = probs.gather(/*dim=*/1, actions.unsqueeze(-1)).squeeze(-1);
-        torch::Tensor log_probs = torch::log(action_probs);
-
-        auto [next_obs, rewards, dones] = env_manager.step_all(actions);
-
-        buffer.insert(obs, actions, log_probs, out.state_value.squeeze(-1), rewards, dones);
-
-        obs = next_obs;
+        // Disable cuDNN for now.
+        // at::globalContext().setUserEnabledCuDNN(false);
+    } else {
+        std::cout << "CUDA not found. Defaulting to CPU." << std::endl;
     }
 
-    std::cout << "Rollout buffer successfully filled!" << std::endl;
-    std::cout << "Final Buffer States:" << std::endl;
-    std::cout << "- Observations Shape: " << buffer.observations.sizes() << std::endl;
-    std::cout << "- Actions Shape: " << buffer.actions.sizes() << std::endl;
-    std::cout << "- Rewards Shape: " << buffer.rewards.sizes() << std::endl;
+    rl::ActorCritic model(9, W, H, 8);
+    // Push model to device.
+    model->to(device);
+
+    rl::VectorEnvManager<W, H, Config> env_manager(num_envs, device);
+
+    // Pass device to buffer.
+    rl::RolloutBuffer buffer(num_steps, num_envs, device);
+    rl::PPOTrainer trainer(model, 3e-4); 
+
+    std::cout << "Starting PPO Training for " << num_generations << " generations...\n" << std::endl;
+    float historical_best_reward = -9999.0f;
+
+    for (int gen = 1; gen <= num_generations; ++gen) {
+        auto gen_start = std::chrono::high_resolution_clock::now();
+
+        // Reset envs on CPU then move to GPU.
+        torch::Tensor obs = env_manager.reset_all().to(device);
+
+        torch::Tensor episode_rewards = torch::zeros({num_envs}, torch::TensorOptions().dtype(torch::kFloat32).device(device));
+        
+        float total_batch_reward = 0.0f;
+        float max_env_reward = -9999.0f;
+        int stable_reactors = 0;
+        int best_env_idx = -1;
+
+        // Phase 1: Play the game and collect data
+        auto p1_start = std::chrono::high_resolution_clock::now();
+        for (int step = 0; step < num_steps; ++step) {
+            torch::NoGradGuard no_grad;
+
+            rl::ActorCriticOutput out = model->forward(obs);
+
+            torch::Tensor probs = torch::softmax(out.action_logits, /*dim=*/-1);
+            torch::Tensor actions = torch::multinomial(probs, /*num_samples=*/1).squeeze(-1);
+            
+            torch::Tensor action_probs = probs.gather(/*dim=*/1, actions.unsqueeze(-1)).squeeze(-1);
+            torch::Tensor log_probs = torch::log(action_probs + 1e-8f);
+
+            // step envs on GPU.
+            auto [next_obs, rewards, dones, step_rf, step_temp] = env_manager.step_all(actions);
+
+            episode_rewards += rewards;
+
+            buffer.insert(obs, actions, log_probs, out.state_value.squeeze(-1), rewards, dones);
+            obs = next_obs;
+
+            // Track metrics on the final step (when the simulation actually fires)
+            if (step == num_steps - 1) {
+                torch::Tensor final_rf_cpu = step_rf.cpu();
+                torch::Tensor final_temp_cpu = step_temp.cpu();
+                torch::Tensor ep_rewards_cpu = episode_rewards.cpu(); 
+
+                auto rf_acc = final_rf_cpu.template accessor<int64_t, 1>();
+                auto temp_acc = final_temp_cpu.template accessor<int32_t, 1>();
+                auto rewards_acc = ep_rewards_cpu.template accessor<float, 1>();
+
+                for (int i = 0; i < num_envs; ++i) {
+                    float r = rewards_acc[i];
+                    total_batch_reward += r;
+                    if (r > 0.25f) stable_reactors++; // If reward > 0, it survived without a meltdown
+
+                    if (r > max_env_reward) {
+                        max_env_reward = r;
+                        best_env_idx = i;
+                    }
+                }
+
+                // --- NEW: Print if we hit a new all-time high score ---
+                if (max_env_reward > historical_best_reward && max_env_reward > 0.0f) {
+                    historical_best_reward = max_env_reward;
+                    
+                    // Build the layout string in memory first
+                    std::stringstream pb_stream;
+                    pb_stream << "NEW PB ACHIEVED: " << historical_best_reward << "\n";
+                    pb_stream << "Power Output:    " << rf_acc[best_env_idx] << " RF/t\n";
+                    pb_stream << "Core Temp:       " << temp_acc[best_env_idx] << " C\n\n";
+                    
+                    torch::Tensor obs_cpu = obs.cpu(); 
+                    auto obs_acc = obs_cpu.template accessor<float, 4>();
+                    
+                    for (int y = 0; y < static_cast<int>(H); ++y) {
+                        for (int x = 0; x < static_cast<int>(W); ++x) {
+                            char block_char = '.';
+                            
+                            for (int c = 0; c < 8; ++c) {
+                                if (obs_acc[best_env_idx][c][y][x] > 0.5f) {
+                                    switch(c) {
+                                        case 1: block_char = '1'; break;
+                                        case 2: block_char = '2'; break;
+                                        case 3: block_char = '4'; break;
+                                        case 4: block_char = 'R'; break;
+                                        case 5: block_char = 'P'; break;
+                                        case 6: block_char = 'V'; break;
+                                        case 7: block_char = 'A'; break;
+                                        default: block_char = '.'; break;
+                                    }
+                                    break; 
+                                }
+                            }
+                            pb_stream << "[ " << block_char << " ] ";
+                        }
+                        pb_stream << "\n";
+                    }
+                    pb_stream << "\n";
+
+                    // 1. Output to the terminal with green color formatting
+                    std::cout << "\n\033[32m" << pb_stream.str() << "\033[0m" << std::endl;
+
+                    // 2. Overwrite the file on disk with the raw text
+                    std::ofstream outfile("/home/buta/Projects/oritech-reactor-optimizer/schematics/best_reactor.txt", std::ios::trunc);
+                    if (outfile.is_open()) {
+                        outfile << pb_stream.str();
+                        outfile.close();
+                    } else {
+                        std::cerr << "Warning: Could not open best_reactor.txt for writing.\n";
+                    }
+                }
+            }
+        }
+        auto p1_end = std::chrono::high_resolution_clock::now();
+        float p1_time = std::chrono::duration<float, std::milli>(p1_end - p1_start).count();
+
+        // Phase 2: Bootstrap the final value for GAE
+        auto p2_start = std::chrono::high_resolution_clock::now();
+        torch::Tensor next_value;
+        {
+            torch::NoGradGuard no_grad;
+            next_value = model->forward(obs).state_value.squeeze(-1);
+        }
+
+        buffer.compute_returns_and_advantage(next_value);
+        auto p2_end = std::chrono::high_resolution_clock::now();
+        float p2_time = std::chrono::duration<float, std::milli>(p2_end - p2_start).count();
+
+        // Phase 3: Update
+        auto p3_start = std::chrono::high_resolution_clock::now();
+        trainer.update(model, buffer);
+        buffer.reset();
+        auto p3_end = std::chrono::high_resolution_clock::now();
+        float p3_time = std::chrono::duration<float, std::milli>(p3_end - p3_start).count();
+
+        // Print generation statistics
+        float avg_reward = total_batch_reward / num_envs;
+        auto gen_end = std::chrono::high_resolution_clock::now();
+        float total_time = std::chrono::duration<float, std::milli>(gen_end - gen_start).count();
+        std::cout << "Gen " << gen 
+                  << " | Avg Reward: " << avg_reward 
+                  << " | Max Reward: " << max_env_reward 
+                  << " | Stable Reactors: " << stable_reactors << "/" << num_envs 
+                  << "\nTotal Time: " << total_time << "ms\n"
+                  << "  Step:     " << p1_time << "ms\n"
+                  << "  GAE:      " << p2_time << "ms\n"
+                  << "  Update:   " << p3_time << "ms\n" 
+                  << "-------------------------------------------------------------------------------------" << std::endl;
+    }
 }
 
 } // namespace reactor_optimizer::runners

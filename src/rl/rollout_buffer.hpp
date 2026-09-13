@@ -1,3 +1,4 @@
+// src/rl/rollout_buffer.hpp
 #pragma once
 
 #include <torch/torch.h>
@@ -13,16 +14,21 @@ public:
     torch::Tensor values;
     torch::Tensor rewards;
     torch::Tensor dones;
+
+    torch::Tensor advantages;
+    torch::Tensor returns;
     
     int current_step;
     int max_steps;
     int num_envs;
 
-    RolloutBuffer(int steps, int envs);
+    RolloutBuffer(int steps, int envs, torch::Device device);
 
     // Inserts a batch of data from all parallel environments simultaneously
     void insert(torch::Tensor obs, torch::Tensor act, torch::Tensor log_p, 
                 torch::Tensor val, torch::Tensor rew, torch::Tensor done);
+
+    void compute_returns_and_advantage(torch::Tensor last_value, float gamma = 0.99f, float gae_lambda = 0.95f);
 
     void reset() {
         current_step = 0;

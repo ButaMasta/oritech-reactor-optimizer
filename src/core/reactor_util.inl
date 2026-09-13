@@ -1,3 +1,4 @@
+// src/core/reactor_util.inl
 namespace reactor_optimizer::core {
 
 template <size_t W, size_t H, ReactorConfig Config>
@@ -100,6 +101,32 @@ SimResult ReactorState<W, H, Config>::simulate_to_equilibrium() {
                     total_heat_generated += heat_gen;
                 }
             }
+        }
+    }
+
+    // Verify that every generator has at least one cooling path.
+    for (int i = 0; i < num_generators; ++i) {
+        int f_idx = generators[i].flat_idx;
+        int gx = f_idx % W;
+        int gy = f_idx / W;
+
+        bool has_cooling_path = false;
+        for (const auto& dir : directions) {
+            int nx = gx + dir.first;
+            int ny = gy + dir.second;
+            if (is_valid_coordinate(nx, ny)) {
+                BlockType nb = get_block(nx, ny);
+                if (nb == BlockType::HeatPipe || nb == BlockType::HeatVent || nb == BlockType::Absorber) {
+                    has_cooling_path = true;
+                    break;
+                }
+            }
+        }
+
+        // If an active rod has NO heat pipes, vents, or absorbers touching it,
+        // it will inevitably meltdown regardless of global cooling capacity.
+        if (!has_cooling_path) {
+            return {rf_per_tick, Config.meltdown_temp + 1, true, false, 0};
         }
     }
 
@@ -207,12 +234,14 @@ SimResult ReactorState<W, H, Config>::simulate_to_equilibrium() {
             return {rf_per_tick, curr_max_temp, true, stabilized, ticks};
         }
 
-        for (int i = 0; i < HISTORY_SIZE; i++) {
-            if (history[i].total_heat == curr_total_heat && 
-                history[i].max_temp == curr_max_temp && 
-                history[i].state_hash == curr_hash) {
-                stabilized = true;
-                break;
+        if (ticks > 200) {
+            for (int i = 0; i < HISTORY_SIZE; i++) {
+                if (history[i].total_heat == curr_total_heat && 
+                    history[i].max_temp == curr_max_temp && 
+                    history[i].state_hash == curr_hash) {
+                    stabilized = true;
+                    break;
+                }
             }
         }
 

@@ -23,8 +23,8 @@ add_executable(reactor_optimizer
     src/main.cpp 
     src/core/cuda/reactor_kernel.cu
     src/rl/actor_critic.cpp
-    src/rl/reactor_gym.cpp
     src/rl/rollout_buffer.cpp
+    src/rl/ppo_trainer.cpp
 )
 
 target_include_directories(reactor_optimizer PRIVATE

@@ -130,6 +130,29 @@ __device__ void simulate_single_reactor(
         return;
     }
 
+    // --- NEW: Topological Connectivity Check ---
+    for (int i = 0; i < num_generators; i++) {
+        int f_idx = generators_idx[i];
+        int gx = f_idx % W;
+        int gy = f_idx / W;
+        
+        bool has_cooling = false;
+        for (int d = 0; d < 4; d++) {
+            int nx = gx + dx[d];
+            int ny = gy + dy[d];
+            if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
+                BlockType nb = static_cast<BlockType>(local_grid[ny * W + nx]);
+                if (nb == BlockType::HeatPipe || nb == BlockType::HeatVent || nb == BlockType::Absorber) {
+                    has_cooling = true;
+                    break;
+                }
+            }
+        }
+        if (!has_cooling) {
+            out_rf = rf_per_tick; out_temp = config.meltdown_temp + 1; out_melted = true; return;
+        }
+    }
+
     // Shrinking the history size to 8 saves precious register memory 
     // while still accurately catching stable oscillating loops.
     constexpr int HISTORY_SIZE = 8;
@@ -220,10 +243,12 @@ __device__ void simulate_single_reactor(
             out_rf = rf_per_tick; out_temp = curr_max_temp; out_melted = true; return;
         }
 
-        for (int i = 0; i < HISTORY_SIZE; i++) {
-            if (hist_heat[i] == curr_total_heat && hist_temp[i] == curr_max_temp && hist_hash[i] == curr_hash) {
-                stabilized = true;
-                break;
+        if (ticks > 200) {
+            for (int i = 0; i < HISTORY_SIZE; i++) {
+                if (hist_heat[i] == curr_total_heat && hist_temp[i] == curr_max_temp && hist_hash[i] == curr_hash) {
+                    stabilized = true;
+                    break;
+                }
             }
         }
 

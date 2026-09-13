@@ -1,11 +1,15 @@
+// src/rl/reactor_gym.hpp
 #pragma once
 #include "core/reactor_util.hpp"
+#include "core/cuda/reactor_kernel.cuh"
 #include <torch/torch.h>
 #include <vector>
+#include <cstdint>
 
 namespace reactor_optimizer::rl {
 
 using core::ReactorState;
+using core::ReactorConfig;
 using core::BlockType;
 
 struct StepResult {
@@ -14,39 +18,27 @@ struct StepResult {
     bool done;
 };
 
-class ReactorEnv {
-private:
-    ReactorState<5, 5> current_reactor;
-    int current_step;
-    
-    // Convert the C++ grid into a [8, 5, 5] LibTorch Tensor
-    torch::Tensor get_observation();
-
-public:
-    ReactorEnv() { reset(); }
-
-    // Wipes the board clean and returns the blank state
-    torch::Tensor reset();
-
-    // Takes an action (0-7), updates the state, and returns the reward
-    StepResult step(int action);
-};
-
+template <size_t W, size_t H, ReactorConfig Config>
 class VectorEnvManager {
 private:
-    std::vector<ReactorEnv> envs;
     int num_envs;
+    int current_step;
+    torch::Device device;
+
+    torch::Tensor grids;
+
+    torch::Tensor get_observations();
 
 public:
-    VectorEnvManager(int count) : num_envs(count) {
-        envs.resize(num_envs);
-    }
+    VectorEnvManager(int count, torch::Device dev);
 
     // Wipes all environments and returns a stacked tensor of shape [Num_Envs, 8, 5, 5]
     torch::Tensor reset_all();
 
     // Takes a tensor of actions [Num_Envs] and returns stacked results
-    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> step_all(torch::Tensor actions);
+    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> step_all(torch::Tensor actions);
 };
 
 }; // namespace reactor_optimizer::rl
+
+#include "reactor_gym.inl"

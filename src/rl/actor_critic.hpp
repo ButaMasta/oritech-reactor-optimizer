@@ -1,3 +1,4 @@
+// src/rl/actor_critic.hpp
 #pragma once
 #include <torch/torch.h>
 
@@ -20,7 +21,7 @@ private:
     torch::nn::Linear critic_head{nullptr};
 
 public:
-    ActorCriticImpl(int in_channels = 8, int grid_w = 5, int grid_h = 5, int num_actions = 8);
+    ActorCriticImpl(int in_channels = 9, int grid_w = 5, int grid_h = 5, int num_actions = 8);
 
     ActorCriticOutput forward(torch::Tensor x);
 };

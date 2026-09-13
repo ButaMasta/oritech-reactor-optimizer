@@ -1,3 +1,4 @@
+// src/main.cpp
 #include "runners.hpp"
 #include <iostream>
 #include <string>
@@ -200,7 +201,7 @@ int main() {
             break;
         }
         case Mode::PPO: {
-            run_ppo_collection();
+            run_ppo_training<OPTIMIZE_W, OPTIMIZE_H, OPTIMIZE_CONFIG>(16384, 2000);
             return 0;
         }
     }
