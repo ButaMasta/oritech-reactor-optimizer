@@ -3,34 +3,38 @@
 
 namespace reactor_optimizer::rl {
 
-ActorCriticImpl::ActorCriticImpl(int in_channels, int grid_w, int grid_h, int num_actions) {
-    // Conv1: preserves 5x5 spatial dimensions (padding=1, kernel=3)
+ActorCriticImpl::ActorCriticImpl(int in_channels, int num_block_types) {
+    // Shared feature extraction (keeps spatial dimensions intact)
     conv1 = register_module("conv1", torch::nn::Conv2d(
         torch::nn::Conv2dOptions(in_channels, 32, 3).padding(1)));
     
-    // Conv2: deepens spatial pattern detection
     conv2 = register_module("conv2", torch::nn::Conv2d(
         torch::nn::Conv2dOptions(32, 64, 3).padding(1)));
 
-    int flattened_dim = 64 * grid_w * grid_h; // 64 * 5 * 5 = 1600
-    shared_fc = register_module("shared_fc", torch::nn::Linear(flattened_dim, 128));
+    // Actor: 1x1 convolution mapping 64 features down to the 8 block types
+    actor_head = register_module("actor_head", torch::nn::Conv2d(
+        torch::nn::Conv2dOptions(64, num_block_types, 1)));
 
-    actor_head = register_module("actor_head", torch::nn::Linear(128, num_actions));
-    critic_head = register_module("critic_head", torch::nn::Linear(128, 1));
+    // Critic: Pool the spatial dimensions away, then calculate a single value
+    critic_pool = register_module("critic_pool", torch::nn::AdaptiveAvgPool2d(
+        torch::nn::AdaptiveAvgPool2dOptions({1, 1})));
+        
+    critic_fc = register_module("critic_fc", torch::nn::Linear(64, 1));
 }
 
 ActorCriticOutput ActorCriticImpl::forward(torch::Tensor x) {
-    // Shared trunk
     x = torch::relu(conv1->forward(x));
     x = torch::relu(conv2->forward(x));
-    x = x.flatten(1); // Flatten to [Batch, 1600]
-    x = torch::relu(shared_fc->forward(x));
 
-    // Heads
-    torch::Tensor logits = actor_head->forward(x);
-    torch::Tensor value = critic_head->forward(x);
+    // ACTOR PATH
+    torch::Tensor logits_2d = actor_head->forward(x); // Shape: [Batch, 8, H, W]
+    torch::Tensor logits = logits_2d.flatten(1);      // Shape: [Batch, 8 * H * W]
 
-    return {logits, value};
+    // CRITIC PATH
+    torch::Tensor pooled = critic_pool->forward(x);   // Shape: [Batch, 64, 1, 1]
+    torch::Tensor val = critic_fc->forward(pooled.flatten(1)); // Shape: [Batch, 1]
+
+    return {logits, val};
 }
 
 }; // namespace reactor_optimizer::rl

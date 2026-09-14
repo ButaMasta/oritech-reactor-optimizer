@@ -22,7 +22,7 @@ public:
     int max_steps;
     int num_envs;
 
-    RolloutBuffer(int steps, int envs, torch::Device device);
+    RolloutBuffer(int steps, int envs, int w, int h, torch::Device device);
 
     // Inserts a batch of data from all parallel environments simultaneously
     void insert(torch::Tensor obs, torch::Tensor act, torch::Tensor log_p, 

@@ -9,6 +9,9 @@
 #include <vector>
 #include <fstream>
 #include <sstream>
+#include <format>
+#include <locale>
+#include <string>
 
 #include "core/reactor_util.hpp"
 #include "core/batch_manager.hpp"
@@ -25,6 +28,12 @@ using core::BlockType;
 using core::ReactorConfig;
 using core::ReactorState;
 using core::Coord;
+
+struct CommaNumPunct : std::numpunct<char> {
+protected:
+    char do_thousands_sep() const override { return ','; }
+    std::string do_grouping() const override { return "\03"; }
+};
 
 template <size_t W, size_t H, ReactorConfig Config = ReactorConfig{}>
 ReactorState<W, H, Config> run_branch_and_bound(std::span<const BlockType> allowed_blocks) {
@@ -101,35 +110,62 @@ ReactorState<W, H, Config> run_simulated_annealing(std::span<const BlockType> al
 template <size_t W, size_t H, core::ReactorConfig Config>
 inline void run_ppo_training(int num_envs = 1000, int num_generations = 500) {
     std::cout << "Initializing PPO environment..." << std::endl;
-    int num_steps = W * H;
-
+    
     // Device selection.
     torch::Device device(torch::kCPU);
     if (torch::cuda::is_available()) {
         std::cout << "CUDA detected. Running on GPU." << std::endl;
         device = torch::Device(torch::kCUDA);
-
-        // Disable cuDNN for now.
-        // at::globalContext().setUserEnabledCuDNN(false);
+        at::globalContext().setUserEnabledCuDNN(true);
+        at::globalContext().setBenchmarkCuDNN(true);
     } else {
         std::cout << "CUDA not found. Defaulting to CPU." << std::endl;
     }
-
-    rl::ActorCritic model(9, W, H, 8);
+    
+    rl::ActorCritic model(8, 8);
     // Push model to device.
     model->to(device);
-
+    
     rl::VectorEnvManager<W, H, Config> env_manager(num_envs, device);
+    
+    // Fixed episode length for Iterative Refinement.
+    int num_steps = env_manager.get_episode_steps();
 
     // Pass device to buffer.
-    rl::RolloutBuffer buffer(num_steps, num_envs, device);
-    rl::PPOTrainer trainer(model, 3e-4); 
+    rl::RolloutBuffer buffer(num_steps, num_envs, W, H, device);
+    rl::PPOTrainer trainer(
+        model, 
+        /*Learning Rate*/ 3e-4f, 
+        /*Clip Ratio*/    0.2f,
+        /*Value Coef*/    0.5f,
+        /*Entropy Coef*/  0.08f
+    ); 
 
     std::cout << "Starting PPO Training for " << num_generations << " generations...\n" << std::endl;
     float historical_best_reward = -9999.0f;
+    float initial_entropy = trainer.get_entropy();
+    float min_entropy = 0.01f;
+    float initial_lr = trainer.get_starting_learning_rate();
+    float min_lr = 1e-5f;
+    int cycle_length = num_generations / 5;
 
     for (int gen = 1; gen <= num_generations; ++gen) {
         auto gen_start = std::chrono::high_resolution_clock::now();
+
+        // Current cycle progress.
+        float cycle_progress = static_cast<float>((gen - 1) % cycle_length) / static_cast<float>(cycle_length);
+
+        // Use a Cosine curve to decay smoothly, then instantly restart
+        float cosine_decay = 0.5f * (1.0f + std::cos(M_PI * cycle_progress));
+        
+        // Learning rate decay.
+        float current_lr = min_lr + ((initial_lr - min_lr) * cosine_decay);
+        trainer.set_learning_rate(current_lr);
+
+        // Entropy Decay.
+        float current_entropy = min_entropy + ((initial_entropy - min_entropy) * cosine_decay);
+        trainer.set_entropy(current_entropy);
+
 
         // Reset envs on CPU then move to GPU.
         torch::Tensor obs = env_manager.reset_all().to(device);
@@ -138,6 +174,7 @@ inline void run_ppo_training(int num_envs = 1000, int num_generations = 500) {
         
         float total_batch_reward = 0.0f;
         float max_env_reward = -9999.0f;
+        bool max_env_reward_stable = false;
         int stable_reactors = 0;
         int best_env_idx = -1;
 
@@ -175,23 +212,31 @@ inline void run_ppo_training(int num_envs = 1000, int num_generations = 500) {
                 for (int i = 0; i < num_envs; ++i) {
                     float r = rewards_acc[i];
                     total_batch_reward += r;
-                    if (r > 0.25f) stable_reactors++; // If reward > 0, it survived without a meltdown
+                    bool stable = (temp_acc[i] < Config.meltdown_temp && rf_acc[i] > 0);
+                    if (stable) {
+                        stable_reactors++;
+                    }
 
                     if (r > max_env_reward) {
                         max_env_reward = r;
+                        max_env_reward_stable = stable;
                         best_env_idx = i;
                     }
                 }
 
                 // --- NEW: Print if we hit a new all-time high score ---
-                if (max_env_reward > historical_best_reward && max_env_reward > 0.0f) {
+                if (max_env_reward_stable && max_env_reward > historical_best_reward && max_env_reward > 0.0f) {
                     historical_best_reward = max_env_reward;
                     
                     // Build the layout string in memory first
                     std::stringstream pb_stream;
-                    pb_stream << "NEW PB ACHIEVED: " << historical_best_reward << "\n";
-                    pb_stream << "Power Output:    " << rf_acc[best_env_idx] << " RF/t\n";
-                    pb_stream << "Core Temp:       " << temp_acc[best_env_idx] << " C\n\n";
+                    // Inject the comma formatting
+                    pb_stream.imbue(std::locale(pb_stream.getloc(), new CommaNumPunct));
+                    
+                    pb_stream << "PB Reward:    " << historical_best_reward << "\n";
+                    pb_stream << "Generation:   " << gen << "\n";
+                    pb_stream << "Power Output: " << rf_acc[best_env_idx] << " RF/t\n";
+                    pb_stream << "Core Temp:    " << temp_acc[best_env_idx] << " C\n\n";
                     
                     torch::Tensor obs_cpu = obs.cpu(); 
                     auto obs_acc = obs_cpu.template accessor<float, 4>();

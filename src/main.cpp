@@ -201,7 +201,7 @@ int main() {
             break;
         }
         case Mode::PPO: {
-            run_ppo_training<OPTIMIZE_W, OPTIMIZE_H, OPTIMIZE_CONFIG>(16384, 2000);
+            run_ppo_training<OPTIMIZE_W, OPTIMIZE_H, OPTIMIZE_CONFIG>(4096, 20000);
             return 0;
         }
     }

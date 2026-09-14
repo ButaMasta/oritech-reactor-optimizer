@@ -44,4 +44,15 @@ target_compile_options(reactor_optimizer PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3>
 )
 
+### DEBUG ###
+# # g++ compiler flags.
+# target_compile_options(reactor_optimizer PRIVATE
+#     $<$<COMPILE_LANGUAGE:CXX>:-g -O0>
+# )
+
+# # NVCC compiler flags.
+# target_compile_options(reactor_optimizer PRIVATE
+#     $<$<COMPILE_LANGUAGE:CUDA>:-g -O0>
+# )
+
 set_property(TARGET reactor_optimizer PROPERTY CXX_STANDARD 20)

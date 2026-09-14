@@ -13,7 +13,11 @@ PPOTrainer::PPOTrainer(ActorCritic& model, float learning_rate, float clip, floa
 }
 
 void PPOTrainer::update(ActorCritic& model, RolloutBuffer& buffer) {
-    torch::Tensor obs_batch = buffer.observations.view({-1, 9, 5, 5});
+    // Dynamically grab dimensions.
+    int h = buffer.observations.size(3);
+    int w = buffer.observations.size(4);
+
+    torch::Tensor obs_batch = buffer.observations.view({-1, 8, h, w});
     torch::Tensor act_batch = buffer.actions.view({-1});
     torch::Tensor old_log_probs_batch = buffer.log_probs.view({-1});
     torch::Tensor returns_batch = buffer.returns.view({-1});
@@ -24,7 +28,7 @@ void PPOTrainer::update(ActorCritic& model, RolloutBuffer& buffer) {
 
     int batch_size = obs_batch.size(0);
     int mini_batch_size = 32768;
-    int epochs = 4;              // Standard PPO practice: review the data 4 times
+    int epochs = 3;              // Standard PPO practice: review the data 4 times
 
     torch::Tensor sum_actor_loss = torch::zeros({1}, obs_batch.options());
     torch::Tensor sum_critic_loss = torch::zeros({1}, obs_batch.options());
